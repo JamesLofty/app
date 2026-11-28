@@ -3209,7 +3209,7 @@ app_ui = ui.page_navbar(
         "Feedback",
         ui.div(
             ui.h2("Feedback"),
-            ui.p("We welcome your feedback on RIVER-PLAST. Write your comments below and select Send feedback to open them in your email app."),
+            ui.p("We want your feedback on RIVER-PLAST. Write your comments"),
             ui.tags.label("Your feedback", **{"for": "feedback-message"}),
             ui.tags.textarea(id="feedback-message", class_="form-control", rows="8"),
             ui.tags.button(
@@ -3218,7 +3218,7 @@ app_ui = ui.page_navbar(
                 class_="btn btn-primary mt-3",
                 onclick="window.location.href='mailto:james.lofty@kit.edu?subject=' + encodeURIComponent('RIVER-PLAST feedback') + '&body=' + encodeURIComponent(document.getElementById('feedback-message').value)",
             ),
-            ui.p("Your email app will open so you can review and send your message.", class_="mt-3"),
+            ui.p("", class_="mt-3"),
             class_="container py-4",
         ),
         value="feedback",
