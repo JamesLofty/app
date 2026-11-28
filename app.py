@@ -3209,7 +3209,7 @@ app_ui = ui.page_navbar(
         "Feedback",
         ui.div(
             ui.h2("Feedback"),
-            ui.p("We want your feedback on RIVER-PLAST. Write your comments"),
+            ui.p("We want your feedback on RIVER-PLAST! Please write your comments and suggestions below"),
             ui.tags.label("Your feedback", **{"for": "feedback-message"}),
             ui.tags.textarea(id="feedback-message", class_="form-control", rows="8"),
             ui.tags.button(
