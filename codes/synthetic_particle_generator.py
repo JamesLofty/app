@@ -30,14 +30,15 @@ g = 9.81                  # m/s2
 # ============================================================
 DEFAULT_POLYMER_PERCENTAGES = {
     "PP": 40.0,
-    "PE": 30.0,
+    "PE": 25.0,
     "PS": 15.0,
     "PET": 10.0,
     "PA": 5.0,
+    "EPS": 5.0,
 }
 
 _FALLBACK_POLYMER_DENSITIES_G_CM3 = {
-    "PE": 0.935, "PET": 1.45, "PA": 1.09, "PP": 0.99, "PS": 1.05,
+    "PE": 0.935, "PET": 1.45, "PA": 1.09, "PP": 0.99, "PS": 1.05, "EPS": 0.025,
 }
 
 
@@ -49,11 +50,11 @@ def _load_polymer_densities() -> dict[str, float]:
     density_data["density"] = pd.to_numeric(density_data["density"], errors="coerce")
 
     densities = _FALLBACK_POLYMER_DENSITIES_G_CM3.copy()
+    for _, row in density_data.dropna(subset=["density"]).iterrows():
+        if row["density"] > 0:
+            densities.setdefault(row["material"], float(row["density"]))
     for polymer in DEFAULT_POLYMER_PERCENTAGES:
-        row = density_data.loc[
-            (density_data["material"] == polymer)
-            & density_data["density"].notna()
-        ]
+        row = density_data.loc[(density_data["material"] == polymer) & density_data["density"].notna()]
         if not row.empty:
             densities[polymer] = float(row.iloc[0]["density"])
     return densities
@@ -355,6 +356,26 @@ def _sample_csf(
     csf[fragment_mask] = rng.normal(loc=0.44, scale=0.19, size=fragment_mask.sum())
 
     return np.clip(csf, 0.01, 1.0)
+
+
+def calculate_measured_microplastics(sizes_um, polymers, shapes, seed=42):
+    """Calculate velocities for recorded sizes, polymers and shape categories."""
+    sizes_um = np.asarray(sizes_um, dtype=float)
+    polymers = np.asarray(polymers, dtype=str)
+    shapes = np.asarray(shapes, dtype=str)
+    particle_type = np.where(shapes == "fibre", "fiber", "fragment")
+    csf = _sample_csf(np.random.default_rng(seed), particle_type)
+    density_g_cm3 = np.array([POLYMER_DENSITIES_G_CM3[p] for p in polymers])
+    size = sizes_um * 1e-6
+    density = density_g_cm3 * 1000.0
+    return pd.DataFrame({
+        "size": size, "size_um": sizes_um, "density": density,
+        "density_g_cm3": density_g_cm3, "polymer": polymers,
+        "particle_type": particle_type, "CSF": csf,
+        "velocity_goral": compute_velocity_goral(size, density, csf, particle_type),
+        "velocity_yu": compute_velocity_yu(size, density, csf),
+        "velocity_dietrich": compute_velocity_dietrich(size, density, csf, particle_type, fiber_roundness=2.0, fragment_roundness=4.0),
+    })
 
 
 def generate_synthetic_microplastics(

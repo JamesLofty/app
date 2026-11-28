@@ -51,6 +51,8 @@ EXAMPLES_DIR = APP_DIR / "examples"
 
 from codes.synthetic_particle_generator import (
     DEFAULT_POLYMER_PERCENTAGES,
+    POLYMER_DENSITIES_G_CM3,
+    calculate_measured_microplastics,
     generate_synthetic_microplastics,
 )
 
@@ -85,7 +87,13 @@ macro_group_labels = {
 
 def standardise_polymer_name(value) -> str | None:
     """Map common short and descriptive polymer names to app polymer groups."""
+    raw = str(value).strip().upper()
+    if raw in POLYMER_DENSITIES_G_CM3:
+        return raw
     name = re.sub(r"[^a-z0-9]", "", str(value).lower())
+    matches = [key for key in POLYMER_DENSITIES_G_CM3 if re.sub(r"[^a-z0-9]", "", key.lower()) == name]
+    if len(matches) == 1:
+        return matches[0]
     aliases = {
         "pe": "PE", "polyethylene": "PE", "polyethylenes": "PE",
         "pp": "PP", "polypropylene": "PP", "polypropylenes": "PP",
@@ -97,30 +105,6 @@ def standardise_polymer_name(value) -> str | None:
     }
     if name in aliases:
         return aliases[name]
-    if "methylstyrene" in name or "styrene" in name:
-        return "PS"
-    if "vinylalcohol" in name:
-        return "PVA"
-    if "vinylchloride" in name or "vinylhalide" in name:
-        return "PVC"
-    if "terephthalate" in name:
-        return "PET"
-    if "polyamide" in name or "nylon" in name:
-        return "PA"
-    if "polyurethane" in name or "polyacrylonitrile" in name:
-        return "PA"
-    if "polyacrylate" in name or "methacrylate" in name or "methacrylamide" in name or "polycarbonate" in name:
-        return "PVA"
-    if "ethersulfone" in name or "ptfe" in name or "tetrafluoroethylene" in name:
-        return "PVC"
-    if "vinylester" in name:
-        return "PET"
-    if "vinylether" in name or "vinylketone" in name:
-        return "PE"
-    if any(token in name for token in ("polysiloxane", "epdm", "polydiene", "butadiene", "isoprene", "ethylenepropylene", "sbr")):
-        return "PE"
-    if name == "abs":
-        return "PS"
     return None
 
 
@@ -173,6 +157,7 @@ if "OSPAR ID" in macro.columns and "Common name" in macro.columns:
             macro_ospar_name_map[str(int(float(ospar_id)))] = str(common_name)
         except (TypeError, ValueError):
             continue
+
 
 MIN_RELIABLE_CAPTURE = 0.05
 LOW_CAPTURE_WARNING = "No estimate (<5% captured)"
@@ -650,16 +635,18 @@ def observation_factor_distribution_from_beta(
     intervals = list(net_z_intervals)
     if not intervals:
         return np.array([], dtype=float)
+    if any(min(float(a), float(b)) < a_bed_frac - 1e-10 or max(float(a), float(b)) > 1.0 - a_surf_frac + 1e-10 for a, b in intervals):
+        return np.array([], dtype=float)
     volumes = np.asarray(
         net_sample_volumes if net_sample_volumes is not None else [1.0] * len(intervals),
         dtype=float,
     )
     if len(volumes) != len(intervals) or not np.isfinite(volumes).all() or (volumes <= 0).any():
-        volumes = np.ones(len(intervals), dtype=float)
+        raise ValueError("Each sampling interval must have a valid sampled volume greater than zero.")
 
     factors = []
     for (lower, upper), volume in zip(intervals, volumes):
-        depth_fraction = abs(float(upper) - float(lower))
+        depth_fraction = abs(float(upper) - float(lower)) / (1.0 - a_bed_frac - a_surf_frac)
         if depth_fraction <= 0:
             continue
         captured, _ = sampling_fraction_distribution_from_beta(
@@ -676,6 +663,96 @@ def observation_factor_distribution_from_beta(
         return np.array([], dtype=float)
     total_volume = sum(volume for volume, _, _ in factors)
     return sum(volume * captured / depth_fraction for volume, depth_fraction, captured in factors) / total_volume
+
+
+def modelled_sample_intervals(samples, records, a_bed_frac, a_surf_frac):
+    """Exclude separate samples outside the modelled zone; reject crossing intervals."""
+    lower = pd.to_numeric(samples["sample_z_min"], errors="coerce")
+    upper = pd.to_numeric(samples["sample_z_max"], errors="coerce")
+    if lower.isna().any() or upper.isna().any() or (lower < 0).any() or (upper > 1).any() or (upper <= lower).any():
+        return samples.iloc[0:0], records.iloc[0:0], "Invalid sampling interval."
+    outside = (upper <= a_bed_frac + 1e-10) | (lower >= 1 - a_surf_frac - 1e-10)
+    crossing = ~outside & ((lower < a_bed_frac - 1e-10) | (upper > 1 - a_surf_frac + 1e-10))
+    if crossing.any():
+        return samples.iloc[0:0], records.iloc[0:0], "Calculation withheld: a sampling interval crosses a model boundary."
+    kept = samples.loc[~outside]
+    if kept.empty:
+        return kept, records.iloc[0:0], "Calculation withheld: all samples are outside the modelled zone."
+    if outside.any():
+        if "sampling_depth_id" not in samples or "sampling_depth_id" not in records or samples["sampling_depth_id"].isna().any() or records["sampling_depth_id"].isna().any():
+            return samples.iloc[0:0], records.iloc[0:0], "Calculation withheld: sampling_depth_id is needed to exclude outside-zone records."
+        ids = set(kept["sampling_depth_id"].astype(str))
+        records = records[records["sampling_depth_id"].astype(str).isin(ids)]
+    return kept, records, ""
+
+
+def validate_sample_volumes(sample_data):
+    """Require a positive, finite sampled volume on every Sample row."""
+    samples = sample_data.copy()
+    volumes = pd.to_numeric(samples["sampled_volume_m3"], errors="coerce")
+    invalid = ~np.isfinite(volumes) | (volumes <= 0)
+    if invalid.any():
+        rows = ", ".join(str(i + 2) for i in np.flatnonzero(invalid.to_numpy())[:5])
+        raise ValueError(f"Sample sheet row(s) {rows}: sampled_volume_m3 must be a number greater than zero.")
+    samples["sampled_volume_m3"] = volumes
+    return samples
+
+
+def validate_particle_sample_ids(sample_data, micro_data, macro_data):
+    """Require each particle to match a river, sample, and sampling depth."""
+    columns = ["river_id", "sample_id", "sampling_depth_id"]
+    frames = []
+    for label, data in [("Sample", sample_data), ("microplastics", micro_data), ("macroplastic", macro_data)]:
+        frame = data.copy()
+        if frame.empty and label != "Sample":
+            frames.append(frame)
+            continue
+        missing = set(columns).difference(frame.columns)
+        if missing:
+            raise ValueError(f"{label} is missing: {', '.join(sorted(missing))}.")
+        for column in columns:
+            blank = frame[column].isna() | frame[column].astype(str).str.strip().eq("")
+            if blank.any():
+                rows = ", ".join(str(i + 2) for i in np.flatnonzero(blank.to_numpy())[:5])
+                raise ValueError(f"{label} has a missing {column} in row(s): {rows}.")
+            frame[column] = frame[column].astype(str).str.strip()
+        frames.append(frame)
+    samples, micro, macro = frames
+    known = set(map(tuple, samples[columns].to_numpy()))
+    for label, frame in [("microplastics", micro), ("macroplastic", macro)]:
+        if frame.empty:
+            continue
+        unmatched = [i for i, key in enumerate(map(tuple, frame[columns].to_numpy())) if key not in known]
+        if unmatched:
+            rows = ", ".join(str(i + 2) for i in unmatched[:5])
+            raise ValueError(f"{label} row(s) {rows} have no matching river_id, sample_id and sampling_depth_id in Sample.")
+    return samples, micro, macro
+
+
+def normalise_sample_heights(sample_data, flow_data):
+    """Convert uploaded heights above the bed in metres to relative heights."""
+    samples = sample_data.copy()
+    flow = flow_data.copy()
+    for frame in (samples, flow):
+        frame["_river_key"] = frame["river_id"].astype(str).str.strip()
+        frame["_sample_key"] = frame["sample_id"].astype(str).str.strip()
+    flow["river_depth_m"] = pd.to_numeric(flow["river_depth_m"], errors="coerce")
+    depths = flow.set_index(["_river_key", "_sample_key"])["river_depth_m"]
+    if depths.index.has_duplicates:
+        raise ValueError("Flow must contain only one row per river_id and sample_id.")
+    keys = pd.MultiIndex.from_frame(samples[["_river_key", "_sample_key"]])
+    depth_values = depths.reindex(keys).to_numpy(dtype=float)
+    if not np.isfinite(depth_values).all() or (depth_values <= 0).any():
+        raise ValueError("Each sample requires a matching Flow row with a positive river_depth_m.")
+    lower = pd.to_numeric(samples["sample_z_min_m"], errors="coerce").to_numpy(dtype=float)
+    upper = pd.to_numeric(samples["sample_z_max_m"], errors="coerce").to_numpy(dtype=float)
+    invalid = ~np.isfinite(lower) | ~np.isfinite(upper) | (lower < 0) | (upper <= lower) | (upper > depth_values + 1e-10)
+    if invalid.any():
+        ids = ", ".join(samples.loc[invalid, "sample_id"].astype(str).unique())
+        raise ValueError(f"Sample heights must satisfy 0 ≤ sample_z_min_m < sample_z_max_m ≤ river_depth_m. Check: {ids}.")
+    samples["sample_z_min"] = lower / depth_values
+    samples["sample_z_max"] = upper / depth_values
+    return samples.drop(columns=["_river_key", "_sample_key"])
 
 
 def format_median_iqr(
@@ -880,6 +957,20 @@ def net_sampling_table(
 
 
 
+def velocity_weighting_factors(beta_values, H, a_bed_frac, a_surf_frac, roughness_m):
+    """Ratio of velocity-weighted to depth-mean concentration in the modelled zone."""
+    z, profiles = rouse_profile_matrix(finite(beta_values), H, a_bed_frac, a_surf_frac, n=250, normalise=False)
+    if profiles.size == 0:
+        return np.array([], dtype=float)
+    z0 = float(roughness_m) / 30.0
+    if z0 <= 0 or z0 >= z[0] * H:
+        return np.full(profiles.shape[0], np.nan)
+    velocity = np.log(z * H / z0)
+    mean_c = np.trapezoid(profiles, z, axis=1) / (z[-1] - z[0])
+    weighted_c = np.trapezoid(profiles * velocity, z, axis=1) / np.trapezoid(velocity, z)
+    return weighted_c / mean_c
+
+
 def sampling_correction_table(
     micro_ranges: list[tuple[str, float, float]],
     macro_selected: list[str],
@@ -902,6 +993,7 @@ def sampling_correction_table(
     micro_concentrations: dict[str, float] | None = None,
     net_z_intervals: list[tuple[float, float]] | None = None,
     net_sample_volumes: list[float] | None = None,
+    roughness_m: float = 0.06,
 ) -> pd.DataFrame:
     """Estimate depth-averaged concentration and optional river load.
 
@@ -981,7 +1073,10 @@ def sampling_correction_table(
             and np.isfinite(q)
             and q >= 0
         ):
-            estimated_load_values = corrected_concentration_values * q
+            factors = velocity_weighting_factors(beta, H, a_bed_frac, a_surf_frac, roughness_m)
+            factors = factors[np.isfinite(observation_factors) & (observation_factors > 0)] if len(factors) == len(observation_factors) else np.array([])
+            estimated_load_values = corrected_concentration_values * factors * q if reliable_capture else np.array([])
+            estimated_load_values = estimated_load_values[np.isfinite(estimated_load_values)]
         else:
             estimated_load_values = np.array([], dtype=float)
         
@@ -1078,15 +1173,18 @@ def macro_item_correction_table(
     component_type: str = "item",
     net_z_intervals: list[tuple[float, float]] | None = None,
     net_sample_volumes: list[float] | None = None,
+    roughness_m: float = 0.06,
+    component_betas: dict[str, np.ndarray] | None = None,
 ) -> pd.DataFrame:
-    """Correct separately measured macrolitter item or class concentrations."""
+    """Correct each component and combine its contribution to the total."""
     rows = []
     corrected_distributions = []
+    load_distributions = []
     capture_distributions = []
     total_measured = 0.0
     q = float(discharge)
     rng = np.random.default_rng(42)
-    draw_count = 5000
+    draw_count = 1 if component_betas is not None and all(len(values) == 1 for values in component_betas.values()) else 5000
     has_unreliable_positive_component = False
     intervals = net_z_intervals or [(net_z_min, net_z_max)]
     sampled_depth_fraction = min(sum(abs(float(upper) - float(lower)) for lower, upper in intervals), 1.0)
@@ -1105,7 +1203,10 @@ def macro_item_correction_table(
     for component_name, measured_concentration in item_concentrations.items():
         c_obs = max(float(measured_concentration), 0.0)
         total_measured += c_obs
-        if component_type == "group":
+        if component_betas is not None:
+            beta = component_betas[component_name]
+            row_name = component_name
+        elif component_type == "group":
             beta = beta_values_for_macro_group(component_name, u_star)
             row_name = macro_group_labels[component_name]
         else:
@@ -1158,9 +1259,13 @@ def macro_item_correction_table(
             if c_obs > 0:
                 has_unreliable_positive_component = True
 
+        factors = velocity_weighting_factors(beta, H, a_bed_frac, a_surf_frac, roughness_m)
+        factors = factors[np.isfinite(observation_factors) & (observation_factors > 0)] if len(factors) == len(observation_factors) else np.array([])
+        raw_load_values = raw_corrected_values * factors * q if len(valid_observation_factors) and len(valid_captured) else np.array([])
+        load_distributions.append(raw_load_values)
         load_values = (
-            corrected_values * q
-            if include_discharge and np.isfinite(q) and q >= 0
+            corrected_values * factors * q
+            if reliable_capture and include_discharge and np.isfinite(q) and q >= 0
             else np.array([], dtype=float)
         )
         median_load = (
@@ -1217,11 +1322,10 @@ def macro_item_correction_table(
                     size=draw_count,
                     replace=True,
                 )
-        total_load_draws = (
-            total_corrected_draws * q
-            if include_discharge and np.isfinite(q) and q >= 0
-            else np.array([], dtype=float)
-        )
+        total_load_draws = np.zeros(draw_count, dtype=float)
+        for values in load_distributions:
+            if len(values):
+                total_load_draws += rng.choice(values, size=draw_count, replace=True)
         if len(capture_distributions) == 1:
             effective_capture_draws = capture_distributions[0].copy()
         elif capture_distributions:
@@ -1304,6 +1408,28 @@ def macro_item_correction_table(
     )
 
     return pd.DataFrame(rows)
+
+
+def measured_micro_correction_table(micro_df, measured_concentration, u_star, **kwargs):
+    """Correct and sum the measured concentration of each recorded particle."""
+    beta = calculate_micro_rouse_mean(u_star, micro_df)
+    if len(beta) == 0 or not np.isfinite(beta).all():
+        raise ValueError("A settling or rising velocity is required for every microplastic particle.")
+    particle_concentration = float(measured_concentration) / len(beta)
+    names = [str(index) for index in range(len(beta))]
+    table = macro_item_correction_table(
+        item_concentrations={name: particle_concentration for name in names},
+        component_betas={name: np.array([value]) for name, value in zip(names, beta)},
+        u_star=u_star,
+        **kwargs,
+    )
+    total = table.iloc[[0]].rename(columns={"Capture (%)": "Expected capture (%)", "Missed (%)": "Expected missed (%)"}).copy()
+    for column, value_column in [("Estimated depth-averaged concentration", "_median_corrected"), ("Estimated load", "_median_load")]:
+        if np.isfinite(total.iloc[0][value_column]):
+            total.loc[total.index[0], column] = fmt_sig(total.iloc[0][value_column])
+    if total.iloc[0]["Estimated depth-averaged concentration"] == MACRO_LOW_CAPTURE_WARNING:
+        total.loc[total.index[0], "Estimated depth-averaged concentration"] = "No estimate (<5% captured for one or more particles)"
+    return total
 
 
 def selected_group_beta_values(
@@ -1866,7 +1992,7 @@ def sample_design_plastic_controls_ui() -> ui.Tag:
             ui.tags.details(
                 ui.tags.summary("How these values are used"),
                 ui.p(
-                    "The macrolitter options represent the 25 most common River-OSPAR litter items observed in rivers, accounting for approximately 80% of total litter (",
+                    "The macrolitter options represent the 24 most common River-OSPAR litter items observed in rivers, accounting for approximately 80% of total litter (",
                     ui.tags.a(ui.tags.em("Lofty et al."), " 2026", href="https://doi.org/10.1021/acs.est.5c13126", target="_blank", rel="noopener"),
                     "). Settling and rising velocity data for these items are taken from ",
                     ui.tags.a(ui.tags.em("Lofty et al."), " 2026", href="https://doi.org/10.31223/X5TF4V", target="_blank", rel="noopener"),
@@ -1910,8 +2036,8 @@ app_ui = ui.page_navbar(
                     }
                     .landing-page {
                         max-width: 900px;
-                        margin: 3rem auto;
-                        padding: 2.5rem;
+                        margin: 2.5rem auto;
+                        padding: 2rem 1.5rem;
                         text-align: center;
                     }
                     .landing-page h1 {
@@ -1923,7 +2049,10 @@ app_ui = ui.page_navbar(
                         font-size: 1.15rem;
                         line-height: 1.65;
                         max-width: 720px;
-                        margin: 1.2rem auto 2rem;
+                        margin: 1.2rem auto 1.7rem;
+                    }
+                    .landing-page p.compact-note {
+                        margin: 0.2rem auto;
                     }
                     .landing-start-button {
                         background: #0b7fc3;
@@ -1962,7 +2091,7 @@ app_ui = ui.page_navbar(
                         justify-content: center;
                         width: 160px;
                         height: 70px;
-                        margin: 2rem 0.5rem 0;
+                        margin: 1.75rem 0.25rem 0;
                         border: 1px dashed #b8c5ce;
                         border-radius: 0.35rem;
                         color: #657580;
@@ -1976,7 +2105,7 @@ app_ui = ui.page_navbar(
                         width: 160px;
                         height: 70px;
                         object-fit: contain;
-                        margin: 2rem 0.5rem 0;
+                        margin: 1.75rem 0.25rem 0;
                     }
                     h2 {
                         font-size: 1.35rem;
@@ -2325,7 +2454,7 @@ app_ui = ui.page_navbar(
                     }
                     .sampling-key-results .bslib-value-box {
                         min-height: 110px;
-                        height: 110px !important;
+                        height: auto !important;
                         background: #e8f3fb !important;
                         color: #173b53 !important;
                         border: 1px solid #c8dfef;
@@ -2653,6 +2782,7 @@ app_ui = ui.page_navbar(
                 landing_logo("imperial.png", "Imperial College London"),
                 landing_logo("moore.jpg", "Moore Institute"),
             ),
+            ui.p(ui.strong("RIVER-PLAST is currently in beta testing."), class_="compact-note"),
             ui.p("Citation: XXX", class_="compact-note"),
             class_="landing-page",
             id="river-plast-home",
@@ -2693,14 +2823,12 @@ app_ui = ui.page_navbar(
                                 ui.tags.li(ui.tags.strong("Width (m): "), "Obtain from field measurements, aerial imagery, or satellite data."),
                                 ui.tags.li(ui.tags.strong("Depth (m): "), "Obtain from field measurements or bathymetric surveys."),
                                 ui.tags.li(ui.tags.strong("Slope (–): "), "Obtain from field elevation measurements, digital elevation models, or satellite water-surface data."),
-                                ui.tags.li(ui.tags.strong("Discharge (m³/s): "), "Obtain from field measurements, nearby gauging stations, or hydrodynamic models."),
                             ),
                             class_="sampling-help",
                         ),
                         ui.input_numeric("design_river_width", "Width (m)", value=20.0, min=0.01, step=0.1),
                         ui.input_numeric("design_river_depth", "Depth (m)", value=1.0, min=0.01, step=0.01),
                         ui.input_numeric("design_slope", "Slope (-)", value=0.00050, min=0.00001, step=0.00001),
-                        ui.input_numeric("design_discharge", "Discharge (m³/s)", value=20.0, min=0.0, step=0.1),
                         ui.input_checkbox("design_direct_ustar", "Enter shear velocity directly", False),
                         ui.panel_conditional("input.design_direct_ustar", ui.input_numeric("design_u_star", "Shear velocity, u* (m/s)", value=0.15, min=0.001, step=0.001)),
                         ui.input_action_button("design_apply_flow", "Apply flow values", class_="btn-primary"),
@@ -2720,7 +2848,7 @@ app_ui = ui.page_navbar(
                     ui.nav_panel(
                         "Advanced",
                         ui.input_slider("design_a_bed_frac", ui.tags.span("Bed reference height ", ui.tags.i("a"), ui.tags.sub("bed"), "/", ui.tags.i("H")), 0.01, 0.30, 0.05, step=0.01),
-                        ui.input_slider("design_a_surf_frac", ui.tags.span("Surface reference offset ", ui.tags.i("a"), ui.tags.sub("surf"), "/", ui.tags.i("H")), 0.01, 0.30, 0.05, step=0.01),
+                        ui.input_slider("design_a_surf_frac", ui.tags.span("Surface reference offset ", ui.tags.i("a"), ui.tags.sub("surf"), "/", ui.tags.i("H")), 0.01, 0.30, 0.01, step=0.01),
                         ui.input_slider("design_iqr_percentiles", "Particle variability percentiles", 0, 100, (25, 75), step=1),
                     ),
                     id="design_tabs",
@@ -2734,8 +2862,9 @@ app_ui = ui.page_navbar(
                         ui.p("The y-axis is river depth."),
                         ui.p("The x-axis shows the concentration relative to the maximum. 1 is the maximum concentration. 0.5 means half of the maximum concentration. 0.1 means 10% of the maximum concentration."),
                         ui.p("Each line represents the median predicted concentration profile for the selected plastic fraction."),
+                        ui.p("Results are presented as the median of the estimates calculated from the profiles in each fraction, with brackets showing the 25th to 75th percentiles."),
                         ui.p("When shown, dashed lines mark the proposed sampling depth."),
-                        ui.p("The app does not report a corrected depth-average concentration or load when the median captured fraction is below 5%, because the sampled depth is not considered sufficiently representative of that plastic fraction."),
+                        ui.p("The tool does not report a corrected depth-average concentration or load when the median captured fraction is below 5%, because the sampled depth is not considered sufficiently representative of that plastic fraction."),
                         ui.p("Stronger turbulent mixing, typically associated with faster flow, produces a more uniform vertical distribution of plastics."),
                         ui.p("Under weaker mixing, plastics become more vertically separated according to their buoyancy. Sinking plastics concentrate near the bottom. Floating plastics concentrate near the surface."),
                         class_="sampling-help-body",
@@ -2770,12 +2899,12 @@ app_ui = ui.page_navbar(
             ui.sidebar(
                 ui.tags.span(id="river-plast-sampling"),
                 ui.p(
-                    "Use this page after field work to convert plastic concentrations measured at one or more discrete depths to a depth-average concentration and plastic load.",
+                    "Use this page after field work to convert microplastic and macrolitter samples collected at one or more discrete depths to a depth-average concentration and plastic load.",
                     class_="sampling-page-intro",
                 ),
                 ui.tags.ol(
                     ui.tags.li("Download the example datasheet."),
-                    ui.tags.li("Enter measured river flow, sampling-depths and plastic data from your sampling campaign."),
+                    ui.tags.li("Enter measured river flow, plastic data and sampling-depths from your sampling campaign."),
                     ui.tags.li("Upload the completed datasheet."),
                     ui.tags.li("Review the predicted profile and corrected results."),
                     ui.tags.li("Export the results."),
@@ -2969,7 +3098,7 @@ app_ui = ui.page_navbar(
                                 ),
                                 min=0.01,
                                 max=0.30,
-                                value=0.05,
+                                value=0.01,
                                 step=0.01,
                             ),
                             ui.input_slider(
@@ -2997,6 +3126,7 @@ app_ui = ui.page_navbar(
                             ui.tags.li("The x-axis shows concentration relative to the maximum. x = 1 is the maximum concentration. x = 0.6 is 60% of the maximum. x = 0.1 is 10% of the maximum and so on."),
                             ui.tags.li("When shown, dashed lines mark the sampled depth interval."),
                             ui.tags.li("The result boxes show estimated particles captured, depth-average concentration and load. See About & Methods for the calculations."),
+                            ui.tags.li("Results are presented as the median of the estimates calculated from the profiles in each fraction, with brackets showing the 25th to 75th percentiles."),
                         ),
                         class_="sampling-help-body",
                     ),
@@ -3075,6 +3205,25 @@ app_ui = ui.page_navbar(
         value="methods",
     ),
 
+    ui.nav_panel(
+        "Feedback",
+        ui.div(
+            ui.h2("Feedback"),
+            ui.p("We welcome your feedback on RIVER-PLAST. Write your comments below and select Send feedback to open them in your email app."),
+            ui.tags.label("Your feedback", **{"for": "feedback-message"}),
+            ui.tags.textarea(id="feedback-message", class_="form-control", rows="8"),
+            ui.tags.button(
+                "Send feedback",
+                type="button",
+                class_="btn btn-primary mt-3",
+                onclick="window.location.href='mailto:james.lofty@kit.edu?subject=' + encodeURIComponent('RIVER-PLAST feedback') + '&body=' + encodeURIComponent(document.getElementById('feedback-message').value)",
+            ),
+            ui.p("Your email app will open so you can review and send your message.", class_="mt-3"),
+            class_="container py-4",
+        ),
+        value="feedback",
+    ),
+
     title=ui.tags.a(
         "RIVER-PLAST: Riverine Plastic Load Assessment and Sampling Tool",
         href="/",
@@ -3089,6 +3238,9 @@ app_ui = ui.page_navbar(
 # ============================================================
 def server(input: Inputs, output: Outputs, session: Session):
 
+    def selected_bed_roughness():
+        return 2.5 * float(applied_sampling_flow.get().get("bed_d50_m", 0.024))
+
     applied_sampling_flow = reactive.Value(
         {
             "u_star": calculate_shear_velocity_from_slope_radius(
@@ -3102,6 +3254,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             "hydraulic_radius_m": 20.0 / 22.0,
             "slope": 0.00050,
             "direct_u_star_m_s": 0.15,
+            "bed_d50_m": 0.024,
         }
     )
     applied_design_flow = reactive.Value(
@@ -3109,7 +3262,6 @@ def server(input: Inputs, output: Outputs, session: Session):
             "u_star": calculate_shear_velocity_from_slope_radius(
                 hydraulic_radius=20.0 / 22.0, slope=0.00050
             ),
-            "discharge": 20.0,
             "river_depth_m": 1.0,
         }
     )
@@ -3176,6 +3328,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                 "hydraulic_radius_m": hydraulic_radius,
                 "slope": slope,
                 "direct_u_star_m_s": direct_u_star,
+                "bed_d50_m": _number(flow, "bed_d50_m", "Flow"),
             }
         )
 
@@ -3190,6 +3343,12 @@ def server(input: Inputs, output: Outputs, session: Session):
         flow_lookup = flow_data.set_index("sample_id")
         result_frames = []
         for sample_id, depth_samples in sample_data.groupby("sample_id", sort=False):
+            sample_records = particle_data[particle_data["sample_id"].astype(str) == str(sample_id)].copy()
+            depth_samples, sample_records, interval_error = modelled_sample_intervals(depth_samples, sample_records, a_bed_frac, a_surf_frac)
+            if interval_error:
+                for plastic_type in sample_records["plastic_type"].unique() if not sample_records.empty else particle_data.loc[particle_data["sample_id"].astype(str) == str(sample_id), "plastic_type"].unique():
+                    result_frames.append(pd.DataFrame([{"sample_id": str(sample_id), "river_id": "", "plastic_type": plastic_type, "result_set": "Micro total" if plastic_type == "microplastic" else "Macrolitter", "Group": "Total", "Expected capture (%)": interval_error, "Measured concentration": "Not available", "Units": "", "Load units": "", "_median_capture": np.nan, "_median_corrected": np.nan, "_median_load": np.nan, "Estimated depth-averaged concentration": interval_error, "Estimated load": interval_error}]))
+                continue
             sample = depth_samples.iloc[0].copy()
             sample_id = str(sample_id)
             river_id = str(sample["river_id"])
@@ -3213,6 +3372,10 @@ def server(input: Inputs, output: Outputs, session: Session):
             depth = _number(flow, "river_depth_m", "Flow")
             slope = _number(flow, "slope", "Flow")
             discharge = _number(flow, "discharge_m3_s", "Flow")
+            d50 = _number(flow, "bed_d50_m", "Flow")
+            roughness = 2.5 * d50
+            if not np.isfinite(roughness) or roughness <= 0 or roughness / 30 >= a_bed_frac * depth:
+                raise ValueError(f"Flow bed_d50_m for {sample_id} must be positive and 2.5 times d50 must be less than 30 times the bed reference height.")
             direct = pd.to_numeric(pd.Series([flow.get("direct_u_star_m_s", np.nan)]), errors="coerce").iloc[0]
             u_star = float(direct) if np.isfinite(direct) and direct > 0 else calculate_shear_velocity_from_slope_radius(
                 width * depth / (width + 2 * depth), slope
@@ -3220,11 +3383,11 @@ def server(input: Inputs, output: Outputs, session: Session):
             z_min = _number(sample, "sample_z_min", "Sample")
             z_max = _number(sample, "sample_z_max", "Sample")
             volume = _number(sample, "sampled_volume_m3", "Sample")
-            records = particle_data[particle_data["sample_id"].astype(str) == sample_id].copy()
+            records = sample_records
             for plastic_type, rows in records.groupby(
                 records["plastic_type"].astype(str).str.lower().str.rstrip("s")
             ):
-                weights = pd.to_numeric(rows["count_weight"], errors="coerce")
+                weights = pd.Series(1.0, index=rows.index) if plastic_type == "microplastic" else pd.to_numeric(rows["count_weight"], errors="coerce")
                 if weights.isna().any() or (weights <= 0).any():
                     continue
                 concentration = float(weights.sum() / volume)
@@ -3249,30 +3412,19 @@ def server(input: Inputs, output: Outputs, session: Session):
                     shapes = shapes.loc[valid]
                     concentration = float(weights.sum() / volume)
                     total_weight = float(weights.sum())
-                    polymer_mix = {
-                        name: 100 * float(weights[polymers == name].sum()) / total_weight
-                        for name in DEFAULT_POLYMER_PERCENTAGES
-                    }
-                    fibre_percent = 100 * float(weights[shapes == "fibre"].sum()) / total_weight
                     lo, hi = float(sizes.min()), float(sizes.max())
                     if lo == hi:
                         lo, hi = max(20.0, lo - 10), min(5000.0, hi + 10)
-                    micro_df = generate_synthetic_microplastics(
-                        n_particles=5000,
-                        size_ranges_um=[(lo, hi)],
-                        polymer_percentages=polymer_mix,
-                        fiber_percent=fibre_percent,
-                        seed=42,
-                    )
-                    result = sampling_correction_table(
-                        micro_ranges=[("synthetic MP", lo, hi)], macro_selected=[],
-                        macro_items_selected=[], use_macro_items=False, u_star=u_star,
+                    micro_df = calculate_measured_microplastics(sizes, polymers, shapes)
+                    result = measured_micro_correction_table(
+                        u_star=u_star,
                         micro_df=micro_df, H=depth, a_bed_frac=a_bed_frac,
                         a_surf_frac=a_surf_frac, net_z_min=z_min,
                         net_z_max=z_max, net_z_intervals=depth_intervals, net_sample_volumes=depth_volumes, measured_concentration=concentration,
                         concentration_units="particles/m3", include_discharge=True,
-                        discharge=discharge, iqr_lower=25, iqr_upper=75,
+                        discharge=discharge, iqr_lower=25, iqr_upper=75, roughness_m=roughness,
                     )
+                    result["Group"] = "Microplastics: total"
                     result_sets = [("Micro total", result)]
                     beta = calculate_micro_rouse_mean(u_star, micro_df=micro_df)
 
@@ -3289,14 +3441,13 @@ def server(input: Inputs, output: Outputs, session: Session):
                             if concentration_fraction is None
                             else concentration_fraction
                         )
-                        group_result = sampling_correction_table(
-                            micro_ranges=[("synthetic MP", lo, hi)], macro_selected=[],
-                            macro_items_selected=[], use_macro_items=False, u_star=u_star,
+                        group_result = measured_micro_correction_table(
+                            u_star=u_star,
                             micro_df=subset, H=depth, a_bed_frac=a_bed_frac,
                             a_surf_frac=a_surf_frac, net_z_min=z_min,
                             net_z_max=z_max, net_z_intervals=depth_intervals, net_sample_volumes=depth_volumes, measured_concentration=concentration_subset,
                             concentration_units="particles/m3", include_discharge=True,
-                            discharge=discharge, iqr_lower=25, iqr_upper=75,
+                            discharge=discharge, iqr_lower=25, iqr_upper=75, roughness_m=roughness,
                         )
                         group_result["Group"] = label
                         result_sets.append((result_set, group_result))
@@ -3318,17 +3469,20 @@ def server(input: Inputs, output: Outputs, session: Session):
                         (1000, 3000, "Microplastics: 1–3 mm"),
                         (3000, 5000, "Microplastics: 3–5 mm"),
                     ]:
+                        observed_in_group = (sizes >= lower) & ((sizes <= upper) if upper == 5000 else (sizes < upper))
+                        synthetic_in_group = (micro_df["size_um"] >= lower) & ((micro_df["size_um"] <= upper) if upper == 5000 else (micro_df["size_um"] < upper))
+                        group_particles = micro_df[synthetic_in_group]
                         add_micro_export_group(
                             label,
-                            micro_df[micro_df["size_um"].between(lower, upper)],
+                            group_particles,
                             "Micro size groups",
+                            concentration_fraction=float(weights[observed_in_group].sum() / total_weight),
                         )
                     for polymer_name in input_polymer_names.drop_duplicates():
                         source_mask = input_polymer_names == polymer_name
-                        model_polymer = polymers.loc[source_mask].iloc[0]
                         add_micro_export_group(
                             f"Microplastics: polymer {polymer_name}",
-                            micro_df[micro_df["polymer"] == model_polymer],
+                            micro_df.loc[source_mask.to_numpy()],
                             "Micro polymers",
                             concentration_fraction=float(weights.loc[source_mask].sum() / total_weight),
                         )
@@ -3344,7 +3498,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                         item_concentrations=item_counts, u_star=u_star, H=depth,
                         a_bed_frac=a_bed_frac, a_surf_frac=a_surf_frac,
                         net_z_min=z_min, net_z_max=z_max, net_z_intervals=depth_intervals, net_sample_volumes=depth_volumes, concentration_units="particles/m3",
-                        include_discharge=True, discharge=discharge, iqr_lower=25, iqr_upper=75,
+                        include_discharge=True, discharge=discharge, iqr_lower=25, iqr_upper=75, roughness_m=roughness,
                     )
                     result_sets = [("Macrolitter", result)]
                 else:
@@ -3371,8 +3525,8 @@ def server(input: Inputs, output: Outputs, session: Session):
             flow_data, sample_data = sheets["Flow"], sheets["Sample"]
             micro_data, macro_data = sheets["microplastics"], sheets["macroplastic"]
             advanced_data = sheets["advanced"].dropna(how="all")
-            required_flow = {"river_id", "sample_id", "river_width_m", "river_depth_m", "slope", "discharge_m3_s"}
-            required_sample = {"sample_id", "river_id", "sample_z_min", "sample_z_max", "sampled_volume_m3"}
+            required_flow = {"river_id", "sample_id", "river_width_m", "river_depth_m", "slope", "discharge_m3_s", "bed_d50_m"}
+            required_sample = {"sample_id", "river_id", "sampling_depth_id", "sample_z_min_m", "sample_z_max_m", "sampled_volume_m3"}
             required_micro = {"river_id", "sample_id", "particle_id", "polymer", "size_um", "shape"}
             required_macro = {"river_id", "sample_id"}
             required_advanced = {"a_bed", "a_surf"}
@@ -3389,28 +3543,33 @@ def server(input: Inputs, output: Outputs, session: Session):
                 ("microplastics", micro_data, required_micro), ("macroplastic", macro_data, required_macro)
             ]:
                 missing = columns.difference(frame.columns)
-                if missing or (label != "macroplastic" and frame.empty):
+                if label == "Sample" and missing.intersection({"sample_z_min_m", "sample_z_max_m"}):
+                    raise ValueError("Sample sheet requires sample_z_min_m and sample_z_max_m as heights above the bed in metres. Download the updated example workbook.")
+                if missing or (label in {"Flow", "Sample"} and frame.empty):
                     raise ValueError(f"{label} is missing: {', '.join(sorted(missing))}.")
+            if micro_data.empty and macro_data.empty:
+                raise ValueError("Add at least one microplastic or macrolitter record.")
+            sample_data = validate_sample_volumes(sample_data)
+            sample_data, micro_data, macro_data = validate_particle_sample_ids(sample_data, micro_data, macro_data)
+            for column in ("river_id", "sample_id"):
+                flow_data[column] = flow_data[column].astype(str).str.strip()
             # Long-form field datasets often repeat the same flow and sampling
             # values for every particle. One unique row per sample is needed here.
             flow_data = flow_data.drop_duplicates(subset=["river_id", "sample_id"], keep="first")
             sample_data = sample_data.drop_duplicates(subset=["river_id", "sample_id", "sampling_depth_id"], keep="first") if "sampling_depth_id" in sample_data else sample_data
+            sample_data = normalise_sample_heights(sample_data, flow_data)
             sheets["Flow"] = flow_data
             sheets["Sample"] = sample_data
             if not sample_data["sample_id"].astype(str).isin(flow_data["sample_id"].astype(str)).all():
                 raise ValueError("Every Sample sample_id must appear in Flow.")
-            known_sample_ids = set(sample_data["sample_id"].astype(str))
-            if not micro_data["sample_id"].astype(str).isin(known_sample_ids).all():
-                raise ValueError("Every microplastic sample_id must appear in Sample.")
-            # An empty macroplastic workflow is valid. Ignore leftover example
-            # rows that are not linked to the imported sampling dataset.
-            macro_data = macro_data[
-                macro_data["sample_id"].astype(str).isin(known_sample_ids)
-            ].copy()
             micro_data = micro_data.copy()
+            if "count_weight" in micro_data and not pd.to_numeric(micro_data["count_weight"], errors="coerce").eq(1).all():
+                raise ValueError("Microplastic count_weight is no longer supported. Enter one row per particle and remove the count_weight column.")
+            unrecognised = micro_data.loc[micro_data["polymer"].map(standardise_polymer_name).isna(), "polymer"].fillna("(blank)").astype(str).unique()
+            if len(unrecognised):
+                raise ValueError("Polymer names not found in the density database: " + ", ".join(unrecognised) + ". Use names from polymer_density_ranges.csv.")
             micro_data["plastic_type"] = "microplastic"
-            if "count_weight" not in micro_data:
-                micro_data["count_weight"] = 1.0
+            micro_data["count_weight"] = 1.0
             macro_data = macro_data.copy()
             macro_data["plastic_type"] = "macroplastic"
             if "count_weight" not in macro_data:
@@ -3442,7 +3601,8 @@ def server(input: Inputs, output: Outputs, session: Session):
             )
             ui.update_slider("samp_a_bed_frac", value=a_bed_frac, session=session)
             ui.update_slider("samp_a_surf_frac", value=a_surf_frac, session=session)
-            first_sample = sample_data.iloc[0]
+            available_sample_ids = set(particle_data["sample_id"].astype(str))
+            first_sample = sample_data[sample_data["sample_id"].astype(str).isin(available_sample_ids)].iloc[0]
             _apply_flow_row(flow_data[flow_data["sample_id"].astype(str) == str(first_sample["sample_id"])].iloc[0])
             imported_sample_metadata.set(first_sample)
             first_records = particle_data[particle_data["sample_id"].astype(str) == str(first_sample["sample_id"])].copy()
@@ -3474,6 +3634,12 @@ def server(input: Inputs, output: Outputs, session: Session):
             (records["sample_id"].astype(str) == str(sample_id))
             & (types == plastic_type)
         ].copy()
+        sheets = imported_batch_workbook.get()
+        samples = sheets.get("Sample", pd.DataFrame()) if sheets else pd.DataFrame()
+        samples = samples[samples["sample_id"].astype(str) == str(sample_id)] if not samples.empty else samples
+        if not samples.empty:
+            advanced = sheets["advanced"].dropna(how="all").iloc[0]
+            _, selected, _ = modelled_sample_intervals(samples, selected, float(advanced["a_bed"]), float(advanced["a_surf"]))
         if plastic_type == "macroplastic" and "macro_item" in selected:
             selected = selected[selected["macro_item"].fillna("").astype(str).str.strip() != ""]
         return selected
@@ -3486,13 +3652,18 @@ def server(input: Inputs, output: Outputs, session: Session):
             return ui.p("Upload a workbook to visualise a sample.")
 
         sample_ids = sample_data["sample_id"].astype(str).drop_duplicates().tolist()
+        records = imported_batch_particles.get()
+        available_ids = set(records["sample_id"].astype(str)) if records is not None and not records.empty else set()
+        first_sample_id = next((sample_id for sample_id in sample_ids if sample_id in available_ids), sample_ids[0])
+        first_types = records.loc[records["sample_id"].astype(str) == first_sample_id, "plastic_type"].astype(str).str.lower().str.rstrip("s") if records is not None and not records.empty else pd.Series(dtype=str)
+        first_type = "microplastic" if (first_types == "microplastic").any() else "macroplastic"
         return ui.div(
             ui.layout_columns(
                 ui.input_selectize(
                     "batch_sample_to_visualise",
                     "Sample",
                     choices=sample_ids,
-                    selected=sample_ids[0],
+                    selected=first_sample_id,
                     options={"dropdownParent": "body"},
                 ),
                 ui.input_selectize(
@@ -3502,7 +3673,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                         "microplastic": "Microplastics",
                         "macroplastic": "Macrolitter",
                     },
-                    selected="microplastic",
+                    selected=first_type,
                 ),
                 ui.panel_conditional(
                     "input.batch_plastic_type === 'microplastic'",
@@ -3527,14 +3698,16 @@ def server(input: Inputs, output: Outputs, session: Session):
                     ui.p("The y-axis is river depth."),
                     ui.p("The x-axis shows the concentration relative to the maximum. 1 is the maximum concentration. 0.5 means half of the maximum concentration. 0.1 means 10% of the maximum concentration."),
                     ui.p("Each line represents the median predicted concentration profile for the selected plastic fraction."),
+                    ui.p("Results are presented as the median of the estimates calculated from the profiles in each fraction, with brackets showing the 25th to 75th percentiles."),
                     ui.p("Dashed lines show the proposed sampling depth."),
-                    ui.p("The app does not report a corrected depth-average concentration or load when the median captured fraction is below 5%, because the sampled depth is not considered sufficiently representative of that plastic fraction."),
+                    ui.p("The tool does not report a corrected depth-average concentration or load when the median captured fraction is below 5%, because the sampled depth is not considered sufficiently representative of that plastic fraction."),
                     ui.p("Stronger turbulent mixing, typically associated with faster flow, produces a more uniform vertical distribution of plastics."),
                     ui.p("Under weaker mixing, plastics become more vertically separated according to their buoyancy. Sinking plastics concentrate near the bottom. Floating plastics concentrate near the surface."),
                     class_="sampling-help-body",
                 ),
                 class_="sampling-help",
             ),
+            ui.output_ui("batch_interval_notice"),
             ui.card(
                 ui.output_plot("batch_profile_plot", height="400px"),
                 full_screen=True,
@@ -3547,6 +3720,25 @@ def server(input: Inputs, output: Outputs, session: Session):
                 class_="sampling-results-card",
             ),
         )
+
+    @render.ui
+    def batch_interval_notice():
+        sheets = imported_batch_workbook.get()
+        if not sheets:
+            return ui.div()
+        sample_id = str(input.batch_sample_to_visualise())
+        rows = sheets["Sample"]
+        rows = rows[rows["sample_id"].astype(str) == sample_id]
+        records = imported_batch_particles.get()
+        records = records[records["sample_id"].astype(str) == sample_id]
+        advanced = sheets["advanced"].dropna(how="all").iloc[0]
+        kept, _, error = modelled_sample_intervals(rows, records, float(advanced["a_bed"]), float(advanced["a_surf"]))
+        if error:
+            return ui.p(error, role="alert")
+        excluded = len(rows) - len(kept)
+        if excluded:
+            return ui.p(f"{excluded} sampling interval(s) outside the modelled zone were excluded from the calculation.")
+        return ui.div()
 
     @reactive.Effect
     @reactive.event(input.batch_sample_to_visualise, input.batch_plastic_type, ignore_init=True)
@@ -3593,6 +3785,10 @@ def server(input: Inputs, output: Outputs, session: Session):
         except Exception:
             return []
         rows = sample_data[sample_data["sample_id"].astype(str) == sample_id]
+        advanced = sheets["advanced"].dropna(how="all").iloc[0]
+        all_records = imported_batch_particles.get()
+        selected_records = all_records[all_records["sample_id"].astype(str) == sample_id]
+        rows, _, _ = modelled_sample_intervals(rows, selected_records, float(advanced["a_bed"]), float(advanced["a_surf"]))
         return [
             (float(row["sample_z_min"]), float(row["sample_z_max"]))
             for _, row in rows.iterrows()
@@ -3740,6 +3936,38 @@ def server(input: Inputs, output: Outputs, session: Session):
 
     @render.plot(alt="Vertical Rouse concentration profile plot for selected imported sample")
     def batch_profile_plot():
+        if not batch_selected_depth_intervals():
+            fig, ax = plt.subplots()
+            ax.text(0.5, 0.5, "Calculation withheld: sample is outside or crosses the modelled zone.", ha="center", va="center", wrap=True, transform=ax.transAxes)
+            ax.axis("off")
+            return fig
+        if str(input.batch_plastic_type()) == "microplastic":
+            records = _batch_sample_records(str(input.batch_sample_to_visualise()), "microplastic")
+            polymers = records["polymer"].map(standardise_polymer_name)
+            sizes = pd.to_numeric(records["size_um"], errors="coerce")
+            weights = pd.to_numeric(records["count_weight"], errors="coerce")
+            shapes = records["shape"].astype(str).str.lower().str.strip().replace({"fiber": "fibre"})
+            valid = polymers.notna() & sizes.between(20, 5000) & weights.gt(0) & shapes.isin(["fibre", "fragment"])
+            polymers, sizes, weights, shapes = polymers[valid], sizes[valid], weights[valid], shapes[valid]
+            if not sizes.empty:
+                low, high = float(sizes.min()), float(sizes.max())
+                if low == high:
+                    low, high = max(20.0, low - 10), min(5000.0, high + 10)
+                particles = calculate_measured_microplastics(sizes, polymers, shapes)
+                detail = str(input.batch_micro_detail())
+                beta = calculate_micro_rouse_mean(selected_samp_u_star(), micro_df=particles)
+                extra = []
+                if detail == "size":
+                    for lo, hi, label in [(20, 100, "20–100 µm"), (100, 300, "100–300 µm"), (300, 1000, "300 µm–1 mm"), (1000, 3000, "1–3 mm"), (3000, 5000, "3–5 mm")]:
+                        mask = (particles["size_um"] >= lo) & ((particles["size_um"] <= hi) if hi == 5000 else (particles["size_um"] < hi))
+                        if mask.any():
+                            extra.append((label, beta[mask]))
+                elif detail == "polymer":
+                    for name in polymers.unique():
+                        mask = particles["polymer"] == name
+                        if mask.any():
+                            extra.append((name, beta[mask]))
+                return make_profile_plot(micro_ranges=[("synthetic MP", low, high)], macro_selected=[], macro_items_selected=[], use_macro_items=False, u_star=selected_samp_u_star(), micro_df=particles, H=selected_flow_depth(), a_bed_frac=float(input.samp_a_bed_frac()), a_surf_frac=float(input.samp_a_surf_frac()), iqr_lower=25, iqr_upper=75, show_net_interval=True, net_z_intervals=batch_selected_depth_intervals(), split_micro_by_direction=detail == "summary", extra_micro_groups=extra, include_micro_total=detail not in {"size", "polymer"}, show_iqr=False)
         return make_profile_plot(
             micro_ranges=selected_samp_micro_ranges(),
             macro_selected=selected_samp_macro_categories(),
@@ -4251,7 +4479,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(
         input.samp_polymer_PE, input.samp_polymer_PET, input.samp_polymer_PA,
-        input.samp_polymer_PP, input.samp_polymer_PS, ignore_init=True,
+        input.samp_polymer_PP, input.samp_polymer_PS, input.samp_polymer_EPS, ignore_init=True,
     )
     def _sync_sampling_polymer_sliders():
         _sync_polymer_group(
@@ -4571,9 +4799,9 @@ def server(input: Inputs, output: Outputs, session: Session):
         )
         units = display_unit(row.get("Units", ""))
         load_units = str(row.get("Load units", "")).strip()
-        if units and corrected not in {"Not available", LOW_CAPTURE_WARNING, MACRO_LOW_CAPTURE_WARNING}:
+        if units and np.isfinite(median_corrected):
             corrected = f"{corrected} {units}"
-        if load_units and load not in {"Not available", LOW_CAPTURE_WARNING, MACRO_LOW_CAPTURE_WARNING}:
+        if load_units and np.isfinite(median_load):
             load = f"{load} {load_units}"
         return ui.div(
             ui.layout_columns(
@@ -4620,7 +4848,7 @@ def server(input: Inputs, output: Outputs, session: Session):
     @reactive.Effect
     @reactive.event(
         input.design_polymer_PE, input.design_polymer_PET, input.design_polymer_PA,
-        input.design_polymer_PP, input.design_polymer_PS, ignore_init=True,
+        input.design_polymer_PP, input.design_polymer_PS, input.design_polymer_EPS, ignore_init=True,
     )
     def _sync_design_polymer_sliders():
         _sync_polymer_group(
@@ -4723,7 +4951,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             else calculate_shear_velocity_from_slope_radius(hydraulic_radius, slope)
         )
         applied_design_flow.set(
-            {"u_star": u_star, "discharge": float(input.design_discharge()), "river_depth_m": depth}
+            {"u_star": u_star, "river_depth_m": depth}
         )
 
     def selected_design_u_star() -> float:
@@ -5065,7 +5293,6 @@ def server(input: Inputs, output: Outputs, session: Session):
                 {"Parameter": "Width (m)", "Value": float(input.design_river_width())},
                 {"Parameter": "Depth (m)", "Value": float(input.design_river_depth())},
                 {"Parameter": "Slope (-)", "Value": float(input.design_slope())},
-                {"Parameter": "Discharge (m³/s)", "Value": float(input.design_discharge())},
                 {"Parameter": "Shear velocity mode", "Value": "Direct" if bool(input.design_direct_ustar()) else "Estimated from hydraulic radius and slope"},
                 {"Parameter": "Shear velocity, u* (m/s)", "Value": float(flow["u_star"])},
             ]
@@ -5543,6 +5770,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                 discharge=selected_samp_discharge(),
                 iqr_lower=selected_samp_iqr_percentiles()[0],
                 iqr_upper=selected_samp_iqr_percentiles()[1],
+                roughness_m=selected_bed_roughness(),
             )
 
         if bool(input.samp_select_macroplastics()):
@@ -5560,6 +5788,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                 iqr_lower=selected_samp_iqr_percentiles()[0],
                 iqr_upper=selected_samp_iqr_percentiles()[1],
                 component_type="group",
+                roughness_m=selected_bed_roughness(),
             )
 
         return sampling_correction_table(
@@ -5582,6 +5811,7 @@ def server(input: Inputs, output: Outputs, session: Session):
             iqr_lower=selected_samp_iqr_percentiles()[0],
             iqr_upper=selected_samp_iqr_percentiles()[1],
             include_macro_members=include_macro_members,
+            roughness_m=selected_bed_roughness(),
         )
 
     def build_net_sampling_results_df() -> pd.DataFrame:
@@ -5834,7 +6064,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                     "Calculated discharge and load estimates.",
                 ],
                 "Contents": [
-                    "Flow values currently applied in the app.",
+                    "Flow values currently applied in the tool.",
                     "Current sample settings.",
                     "Current plastic selection and measured concentrations.",
                     "Current microplastic population settings.",
@@ -6032,7 +6262,7 @@ def server(input: Inputs, output: Outputs, session: Session):
                     flow_row = flow_data[flow_data["sample_id"].astype(str) == sample_id].iloc[0] if not flow_data.empty else pd.Series(dtype=object)
                     depth_rows = sample_data[sample_data["sample_id"].astype(str) == sample_id] if not sample_data.empty else pd.DataFrame()
                     sampling_depths = ", ".join(
-                        f"{float(row['sample_z_min']):.2f}–{float(row['sample_z_max']):.2f} z/H"
+                        f"{float(row['sample_z_min_m']):.3g}–{float(row['sample_z_max_m']):.3g} m above bed"
                         for _, row in depth_rows.iterrows()
                     )
                     flow_section = pd.DataFrame({
@@ -6390,4 +6620,4 @@ def server(input: Inputs, output: Outputs, session: Session):
 
 
 
-app = App(app_ui, server)
+app = App(app_ui, server, static_assets={"/figures": APP_DIR / "figures"})
