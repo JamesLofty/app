@@ -135,7 +135,7 @@ Load estimates assume that the sampled vertical is representative across the riv
 The velocity profile is proportional to ln(<i>z</i>/<i>z</i><sub>0</sub>), where <i>z</i><sub>0</sub> is the roughness length. Users provide <i>d</i><sub>50</sub>, the median bed grain size, in metres in the Flow sheet. The tool estimates grain roughness as <i>k</i><sub>s</sub> = 2.5<i>d</i><sub>50</sub>, a relationship listed in the [HEC-RAS sediment technical reference](https://www.hec.usace.army.mil/software/hec-ras/documentation/HEC-RAS_2D_Sediment_Technical_Reference.pdf), and sets <i>z</i><sub>0</sub> = <i>k</i><sub>s</sub>/30. The grain-roughness estimate does not include additional roughness from bedforms.
 
 <figure>
-<img src="figures/sus_transport.png" alt="Illustrative concentration, water velocity and suspended transport profiles with near-bed and near-surface zones shaded" style="width: 50%; max-width: 100%; height: auto; display: block; margin: 0 auto;">
+<img src="figures/figures/sus_transport.png" alt="Illustrative concentration, water velocity and suspended transport profiles with near-bed and near-surface zones shaded" style="width: 50%; max-width: 100%; height: auto; display: block; margin: 0 auto;">
 <figcaption>Illustrative concentration and downstream water velocity profiles for sinking particles, and their product, suspended transport. The curves are individually scaled. The shaded near-bed and near-surface zones lie outside the modelled suspended water column; the tool does not calculate bedload or surface load separately.</figcaption>
 </figure>
 
