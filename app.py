@@ -1603,7 +1603,7 @@ def make_profile_plot(
                     display_low,
                     display_high,
                     alpha=0.08,
-                    zorder=0,
+                    zorder=3,
                     label="Sampling depth" if net_number == 1 else None,
                 )
                 ax.axhline(
