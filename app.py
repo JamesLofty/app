@@ -1603,7 +1603,7 @@ def make_profile_plot(
                     display_low,
                     display_high,
                     alpha=0.08,
-                    zorder=0,
+                    zorder=3,
                     label="Sampling depth" if net_number == 1 else None,
                 )
                 ax.axhline(
@@ -1666,7 +1666,7 @@ def make_profile_plot(
         )
 
     if plotted_any:
-        ax.legend(loc="best", fontsize=PLOT_FONT_STANDARD)
+        ax.legend(loc="lower right", fontsize=PLOT_FONT_STANDARD)
     else:
         ax.text(
             0.5,
@@ -3225,7 +3225,7 @@ app_ui = ui.page_navbar(
     ),
 
     title=ui.tags.a(
-        "RIVER-PLAST: Riverine Plastic Load Assessment and Sampling Tool",
+        "RIVER-PLAST: River PLAstic Sampling Tool",
         href="/",
         class_="navbar-brand-home",
     ),
