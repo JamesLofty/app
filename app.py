@@ -1666,7 +1666,7 @@ def make_profile_plot(
         )
 
     if plotted_any:
-        ax.legend(loc="lower left", fontsize=PLOT_FONT_STANDARD)
+        ax.legend(loc="lower right", fontsize=PLOT_FONT_STANDARD)
     else:
         ax.text(
             0.5,
