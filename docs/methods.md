@@ -9,7 +9,17 @@ The tool has two workflows:
 
 **Sample correction** supports analysis after field work. Users upload river flow, sampling-depth, sampled-volume, and plastic-count data. The tool estimates captured (or missed) fractions, depth-average concentrations, and plastic load for each sample.
 
-RIVER-PLAST provides first-order estimates of vertical concentration profiles for suspended plastics. It does not consider surface load or bed load plastics. The model assumes uniform flow conditions and that particles are in equilibrium with the supplied flow conditions. It may therefore be less suitable for rivers with uneven or rocky beds, or highly variable flow conditions. The model does not represent biofouling, surface tension effects, wind, vegetation, aggregation, or spatial variation in particle supply.
+RIVER-PLAST provides first-order estimates of vertical concentration profiles for suspended plastics. It does not consider plastics transported as surface load or bed load.
+
+The model assumes uniform flow conditions and that particles are in equilibrium with the supplied flow conditions. It may therefore be less suitable for rivers where concentration profiles struggle to develop, such as those with uneven or rocky beds or highly variable flow conditions.
+
+Depth-average concentration and load estimates assume that the sampled particles are representative of the particles supplied to the water column. This assumption may be more limiting for macrolitter than microplastics, as macrolitter can travel as discrete, intermittently supplied items.
+
+Samples collected at one location across a river may not represent concentrations across its full width.  Any estimated load therefore assumes that the supplied concentrations and modelled vertical profiles are representative of the cross-section.
+
+The model does not represent biofouling, surface tension effects, wind, vegetation, aggregation, or spatial variation in particle supply.
+
+
 
 ## Methods
 

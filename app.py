@@ -1506,7 +1506,7 @@ def make_profile_plot(
     include_micro_total: bool = True,
     show_iqr: bool = False,
     warning_text: str | None = None,
-    display_actual_depth: bool = False,
+    display_actual_depth: bool = True,
 ) -> plt.Figure:
     """
     Build the vertical Rouse profile figure.
@@ -1642,7 +1642,7 @@ def make_profile_plot(
         fontsize=PLOT_FONT_STANDARD,
     )
     ax.set_ylabel(
-        "River depth above bed (m)" if display_actual_depth else r"Relative river depth, $z/H$",
+        "Height above bed (m)" if display_actual_depth else r"Relative river depth, $z/H$",
         fontsize=PLOT_FONT_STANDARD,
     )
     ax.set_ylim(0, H * 1.02 if display_actual_depth else 1.02)

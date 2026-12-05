@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="470" viewBox="0 0 1200 470">
+<rect width="1200" height="470" fill="white"/>
+<path d="M35 95 C85 90 95 125 125 190 C155 255 190 320 260 330 C330 335 345 350 390 350 C435 350 450 335 515 330 C585 325 620 260 650 190 C680 125 690 90 740 95" fill="none" stroke="black" stroke-width="3"/>
+<path d="M96 120 H680" stroke="#1685e8" stroke-width="3"/>
+<path d="M367 120 H413 V349 H367 Z" fill="#dff5d7" fill-opacity=".65" stroke="#55c527" stroke-width="3"/>
+<path d="M367 200 H413 M367 250 H413" stroke="#555" stroke-width="2" stroke-dasharray="3 3"/>
+<g fill="#13ad35"><circle cx="115" cy="132" r="5"/><circle cx="145" cy="143" r="5"/><circle cx="185" cy="132" r="5"/><circle cx="225" cy="145" r="5"/><circle cx="260" cy="131" r="5"/><circle cx="305" cy="145" r="5"/><circle cx="345" cy="132" r="5"/><circle cx="382" cy="137" r="5"/><circle cx="425" cy="143" r="5"/><circle cx="470" cy="132" r="5"/><circle cx="510" cy="144" r="5"/><circle cx="555" cy="132" r="5"/><circle cx="600" cy="145" r="5"/><circle cx="655" cy="132" r="5"/></g>
+<g fill="#2878d5"><circle cx="160" cy="180" r="5"/><circle cx="210" cy="210" r="5"/><circle cx="250" cy="175" r="5"/><circle cx="290" cy="240" r="5"/><circle cx="330" cy="190" r="5"/><circle cx="380" cy="220" r="5"/><circle cx="400" cy="270" r="5"/><circle cx="440" cy="190" r="5"/><circle cx="485" cy="230" r="5"/><circle cx="530" cy="185" r="5"/><circle cx="570" cy="240" r="5"/><circle cx="620" cy="180" r="5"/><circle cx="350" cy="285" r="5"/><circle cx="470" cy="280" r="5"/></g>
+<g fill="#ff6969"><circle cx="245" cy="300" r="5"/><circle cx="275" cy="315" r="5"/><circle cx="310" cy="302" r="5"/><circle cx="340" cy="325" r="5"/><circle cx="375" cy="312" r="5"/><circle cx="400" cy="330" r="5"/><circle cx="430" cy="310" r="5"/><circle cx="460" cy="325" r="5"/><circle cx="490" cy="302" r="5"/><circle cx="520" cy="315" r="5"/></g>
+<g font-family="Arial, sans-serif" fill="black"><text x="790" y="62" font-size="24">Vertical concentration profiles</text><text x="960" y="415" text-anchor="middle" font-size="21">Concentration</text><text transform="translate(765 240) rotate(-90)" text-anchor="middle" font-size="21">Height above bed</text></g>
+<rect x="795" y="85" width="360" height="265" fill="#f5faf1" stroke="black" stroke-width="2"/>
+<rect x="795" y="178" width="360" height="55" fill="#d9eaf1"/>
+<path d="M795 178 H1155 M795 233 H1155" stroke="#666" stroke-width="2" stroke-dasharray="3 4"/>
+<path d="M798 348 C800 230 810 130 1152 88" fill="none" stroke="#0aa322" stroke-width="4"/>
+<path d="M798 88 C803 230 850 325 1152 348" fill="none" stroke="#ff3939" stroke-width="4"/>
+<path d="M975 85 V350" fill="none" stroke="#1764ed" stroke-width="4"/>
+<g font-family="Arial, sans-serif" font-size="22"><text x="1050" y="120" fill="#0aa322">Rising</text><text x="985" y="275" fill="#1764ed">Uniform</text><text x="810" y="320" fill="#ff3939">Sinking</text></g>
+</svg>
